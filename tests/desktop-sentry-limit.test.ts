@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { createReporter } from '../desktop/src/sentry.ts';
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, endpoint?: string) {
   t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 22, 23) });
   const dir = await mkdtemp(join(tmpdir(), 'error-limit-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -19,6 +20,7 @@ async function fixture(t: TestContext) {
     dir, channel: 'stable', version, ids: {}, dsn: new URL('/1', 'https://example.invalid').href.replace('//', '//test@'),
     allowed: () => true, hasDump: () => false,
     transport: async (_, init) => {
+      if (endpoint) return fetch(endpoint, init);
       const item = JSON.parse(String(init.body).split('\n')[2]);
       if (offline) throw new Error('offline');
       order.push(item.level ?? item.status);
@@ -62,17 +64,17 @@ test('daily fingerprints survive a restart while release health counts all error
   assert.equal(f.events.length, 12);
   await f.capture(1, true);
   await f.capture(1, true);
-  assert.deepEqual(f.events.slice(12).map(e => e.level), ['fatal', 'fatal']);
+  assert.deepEqual(f.events.slice(12).map(e => e.level), ['fatal']);
   await f.restart();
   assert.deepEqual(f.sessions.map(s => [s.status, s.errors]), [
     ['ok', 0], ['exited', 3], ['ok', 0], ['crashed', 16], ['ok', 0],
   ]);
   await f.capture(1);
-  assert.equal(f.events.length, 14);
+  assert.equal(f.events.length, 13);
   t.mock.timers.tick(3_600_000);
   await f.capture(1);
-  assert.equal(f.events.length, 15);
-  assert.equal(f.events.at(-1)?.extra?.suppressed_since_last_event, 3);
+  assert.equal(f.events.length, 14);
+  assert.equal(f.events.at(-1)?.extra?.suppressed_since_last_event, 2);
 });
 
 test('invalid limit records recover to a bounded day', async t => {
@@ -109,12 +111,11 @@ test('transient error replay is bounded across launches without dropping session
   await f.capture(1);
   for (let i = 0; i < 26; i++) {
     t.mock.timers.tick(61_000);
-    if (i === 10) await f.restart();
-    else await f.capture(1, true);
+    await f.restart();
   }
   assert.equal(f.events.filter(e => e.level === 'error').length, 24);
-  assert.equal(f.events.filter(e => e.level === 'fatal').length, 25);
-  assert.equal(f.sessions.length, 3);
+  assert.equal(f.events.filter(e => e.level === 'fatal').length, 0);
+  assert.equal(f.sessions.length, 53);
 });
 
 async function exhaustOrdinary(t: TestContext) {
@@ -160,17 +161,17 @@ test('route boundaries have their own bounded daily fingerprints and attempts', 
   await boundary(1);
   for (let i = 0; i < 7; i++) {
     t.mock.timers.tick(61_000);
-    await f.capture(1, true);
+    await f.restart();
   }
   assert.equal(f.events.slice(28).filter(e => e.level === 'error').length, 6);
 });
 
-test('one retained 503 cannot spend the shared minute on retries ahead of 15 crashes', async t => {
+test('one retained 503 cannot spend the shared minute on retries ahead of admitted crashes', async t => {
   const f = await fixture(t);
   f.response(503);
   await f.capture(1);
   for (let i = 0; i < 15; i++) await f.capture(i, true);
-  assert.deepEqual(f.order, ['ok', 'error', ...Array(15).fill('fatal')]);
+  assert.deepEqual(f.order, ['ok', 'error', ...Array(3).fill('fatal')]);
 });
 
 test('recovery sends sessions and crashes in order before one 429 from twelve pending errors', async t => {
@@ -183,4 +184,46 @@ test('recovery sends sessions and crashes in order before one 429 from twelve pe
   f.response(429);
   await f.restart();
   assert.deepEqual(f.order, ['ok', 'fatal', 'crashed', 'ok', 'error']);
+});
+
+test('loopback collector bounds crash loops across restarts and upgrades until UTC midnight', async t => {
+  const levels: string[] = [];
+  let fail = false;
+  const server = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const item = JSON.parse(body.split('\n')[2]);
+    levels.push(item.level ?? item.status);
+    res.writeHead(fail && item.level === 'fatal' ? 503 : 200).end();
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const f = await fixture(t, 'http://127.0.0.1:' + address.port);
+  const count = (level: string) => levels.filter(entry => entry === level).length;
+  for (let i = 1; i <= 30; i++) await f.capture(i);
+  for (let i = 1; i <= 10; i++) await f.capture(i, false, false, true);
+  assert.equal(count('error'), 15);
+  for (const line of [1, 1, 1, 2, 3, 4, 5]) {
+    t.mock.timers.tick(61_000);
+    await f.capture(line, true);
+    if (line === 1) assert.equal(count('fatal'), 1);
+    await f.restart();
+  }
+  assert.equal(count('crashed'), 7);
+  assert.equal(count('fatal'), 3);
+  await f.restart('1.0.1');
+  await f.capture(6, true);
+  assert.equal(count('fatal'), 3);
+  t.mock.timers.tick(3_600_000);
+  fail = true;
+  await f.capture(1, true);
+  assert.equal(count('fatal'), 4);
+  for (let i = 0; i < 9; i++) {
+    t.mock.timers.tick(61_000);
+    await f.restart();
+  }
+  assert.equal(count('fatal'), 9);
+  assert.equal(count('ok'), 18);
 });

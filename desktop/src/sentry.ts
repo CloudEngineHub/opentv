@@ -3,7 +3,7 @@ import { BRAND } from '../../shared/brand.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { release as kernelRelease } from 'node:os';
 import path from 'node:path';
-import type { gpuSnapshot } from './gpu-snapshot.ts';
+import type { gpuContext } from './gpu-snapshot.ts';
 import type { Fault } from '../../shared/desktop-fault.ts';
 import { persist, readRecord, sessionHealth } from './sentry-session.ts';
 
@@ -20,6 +20,29 @@ export function endpoints(dsn: string) {
 export type Role = 'main' | 'sidecar' | 'renderer' | 'gpu' | 'child';
 type Pending = { at: number; id: string; type: 'session' | 'event'; payload: object };
 
+const desktopTags = { product_domain: 'opentv', app: 'desktop' };
+
+function omitEvent(reason: string, locations?: number) {
+  return reason === 'event_loop_stall' || (reason === 'window_error' && !locations);
+}
+
+type EventPayload = {
+  level?: string;
+  tags?: object;
+  exception?: { values?: { value: string; stacktrace?: { frames?: unknown[] } }[] };
+};
+
+const exception = (item: Pending) => (item.payload as EventPayload)?.exception?.values?.[0];
+
+function restore(item: Pending) {
+  if (item.type === 'session') return true;
+  const payload = item.payload as EventPayload;
+  const error = exception(item);
+  if (!error || omitEvent(error.value, error.stacktrace?.frames?.length)) return false;
+  payload.tags = { ...payload.tags, ...desktopTags };
+  return true;
+}
+
 function osContext() {
   const name = process.platform === 'darwin' ? 'macOS' : process.platform === 'win32' ? 'Windows' : 'Linux';
   const version = 'getSystemVersion' in process && typeof process.getSystemVersion === 'function'
@@ -28,17 +51,11 @@ function osContext() {
   return { name, version: /^\d+(?:\.\d+){0,3}/.exec(version)?.[0] };
 }
 
-function gpuContext(snapshot?: ReturnType<typeof gpuSnapshot>) {
-  const device = snapshot?.devices.find(item => item.active);
-  if (!device || ![device.vendorId, device.deviceId].every(id => Number.isInteger(id) && id >= 0 && id <= 0xffffffff)) return;
-  return { vendor_id: String(device.vendorId), id: String(device.deviceId), driver_version: device.driverVersion };
-}
-
 // OpenMotion-style envelope transport. Queue *before* fetch so fatal events
 // survive immediate process termination. Never enqueue raw exception text.
 export function createReporter(options: {
   dsn: string; version: string; channel: string; dir: string; ids: Record<string, string>;
-  gpu?: () => ReturnType<typeof gpuSnapshot> | undefined;
+  gpu?: () => ReturnType<typeof gpuContext>;
   allowed: () => boolean; hasDump: (since: number) => boolean; ready?: Promise<void>;
   transport: (url: string, init: RequestInit) => Promise<Response>;
 }) {
@@ -59,9 +76,8 @@ export function createReporter(options: {
   let controller = new AbortController();
   const save = () => persist(file, queue.length ? { key, queue } : null);
 
-  const isError = (item: Pending) => item.type === 'event' && (item.payload as { level?: string })?.level === 'error';
-  const isBoundary = (item: Pending) => isError(item) &&
-    (item.payload as { exception?: { values?: { value?: string }[] } }).exception?.values?.[0]?.value === 'route_boundary';
+  const isError = (item: Pending) => (item.payload as EventPayload)?.level === 'error';
+  const isBoundary = (item: Pending) => isError(item) && exception(item)?.value === 'route_boundary';
   let retryErrorsAt = 0;
   async function drain() {
     if (options.ready) await options.ready;
@@ -75,7 +91,7 @@ export function createReporter(options: {
       while (attempts.length && attempts[0] <= now - 60000) attempts.shift();
       if (attempts.length >= 20) return;
       const nonfatal = isError(item);
-      if (nonfatal && !limit.attempt(isBoundary(item) ? 'boundary' : 'ordinary')) {
+      if (item.type === 'event' && !limit.attempt(!nonfatal ? 'fatal' : isBoundary(item) ? 'boundary' : 'ordinary')) {
         queue = queue.filter(entry => entry !== item);
         save();
         continue;
@@ -145,7 +161,7 @@ export function createReporter(options: {
       const saved = readRecord(file);
       if (saved?.key === key && Array.isArray(saved.queue)) {
         queue = saved.queue.slice(-20).filter((item: Pending) =>
-          item && ['event', 'session'].includes(item.type) && item.at <= Date.now() && Date.now() - item.at < 7 * 86400000);
+          item && ['event', 'session'].includes(item.type) && item.at <= Date.now() && Date.now() - item.at < 7 * 86400000 && restore(item));
       }
       session.start(options.hasDump);
     }
@@ -159,8 +175,8 @@ export function createReporter(options: {
       sync();
       if (!active) return;
       session.error(fatal);
-      if (!fatal && localOnly) return;
-      const skipped = fatal ? 0 : limit.admit(role, reason, fault);
+      if ((!fatal && localOnly) || omitEvent(reason, fault.locations.length)) return;
+      const skipped = limit.admit(role, reason, fault, fatal);
       if (skipped === undefined) return;
       const event_id = randomUUID().replaceAll('-', '');
       const frames = fault.locations.map(({ file, line, column }) => ({
@@ -173,13 +189,12 @@ export function createReporter(options: {
       send('event', {
         extra: skipped ? { suppressed_since_last_event: skipped } : undefined,
         event_id, timestamp, release, environment: channel, platform: 'javascript', level: fatal ? 'fatal' : 'error',
-        // Stackless stalls from different processes must not collapse into a single issue.
-        fingerprint: !fatal && (reason === 'event_loop_stall' || reason === 'unresponsive') ? [role, reason] : undefined,
-        tags: { process_role: role, incident_id: incidentId, release_channel: channel,
+        fingerprint: !fatal && reason === 'unresponsive' ? [role, reason] : undefined,
+        tags: { ...desktopTags, process_role: role, incident_id: incidentId, release_channel: channel,
           host_platform: process.platform, host_arch: process.arch, shell_version: options.version },
         contexts: {
           runtime: { name: 'Electron', version: process.versions.electron },
-          os: osContext(), gpu: gpuContext(options.gpu?.()),
+          os: osContext(), gpu: options.gpu?.(),
         },
         exception: { values: [{ type: fault.name, value: reason, stacktrace: { frames } }] },
         debug_meta: { images }, breadcrumbs: breadcrumbs.slice(),

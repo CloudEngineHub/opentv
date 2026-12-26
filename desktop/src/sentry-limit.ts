@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import type { Fault } from '../../shared/desktop-fault.ts';
 import { persist, readRecord } from './sentry-session.ts';
 
-const limits = { ordinary: 12, boundary: 3 };
+const limits = { ordinary: 12, boundary: 3, fatal: 3 };
 type Group = keyof typeof limits;
 const today = () => Math.floor(Date.now() / 86_400_000);
 const count = (n: unknown) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : 0;
@@ -22,10 +22,12 @@ export function errorLimit(dir: string, release: string) {
     const day = today();
     if (state?.day === day) return state;
     const saved = state ?? readRecord(file);
-    const same = saved?.day === day && saved.release === release ? saved : undefined;
+    const daily = saved?.day === day ? saved : undefined;
+    const same = daily?.release === release ? daily : undefined;
     state = {
       day, release, suppressed: count(saved?.suppressed),
       ordinary: bucket(same?.ordinary, 'ordinary'),
+      fatal: bucket(daily?.fatal, 'fatal'),
       boundary: bucket(same?.boundary, 'boundary'),
     };
     return state;
@@ -36,9 +38,9 @@ export function errorLimit(dir: string, release: string) {
     persist(file, data);
   }
   return {
-    admit(role: string, reason: string, fault: Fault) {
+    admit(role: string, reason: string, fault: Fault, fatal: boolean) {
       const data = current();
-      const group = reason === 'route_boundary' ? 'boundary' : 'ordinary';
+      const group = fatal ? 'fatal' : reason === 'route_boundary' ? 'boundary' : 'ordinary';
       const { seen } = data[group];
       const id = createHash('sha256').update(JSON.stringify([role, reason, fault.name, fault.locations])).digest('hex').slice(0, 32);
       if (seen.length >= limits[group] || seen.includes(id)) return suppress();
