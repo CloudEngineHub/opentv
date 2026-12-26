@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,7 +10,7 @@ async function fixture(t: TestContext, endpoint?: string) {
   t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 22, 23) });
   const dir = await mkdtemp(join(tmpdir(), 'error-limit-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const events: { level: string; extra?: { suppressed_since_last_event: number } }[] = [];
+  const events: { level: string; tags: Record<string, string>; extra?: { suppressed_since_last_event: number } }[] = [];
   const sessions: { status: string; errors: number }[] = [];
   let status = 200;
   let offline = false;
@@ -31,7 +31,7 @@ async function fixture(t: TestContext, endpoint?: string) {
   });
   let reporter = start();
   return {
-    events, sessions, order, file: join(dir, 'stable', 'error-limit.json'),
+    events, sessions, order, outbox: join(dir, 'stable', 'outbox.json'), file: join(dir, 'stable', 'error-limit.json'),
     offline(value: boolean) { offline = value; },
     response(code: number) { status = code; },
     async restart(next = version) {
@@ -226,4 +226,27 @@ test('loopback collector bounds crash loops across restarts and upgrades until U
   }
   assert.equal(count('fatal'), 9);
   assert.equal(count('ok'), 18);
+});
+
+test('legacy outbox replay drops noise and labels retained events with their original version', async t => {
+  const f = await fixture(t);
+  f.offline(true);
+  for (let line = 1; line <= 3; line++) await f.capture(line);
+  const saved = JSON.parse(await readFile(f.outbox, 'utf8'));
+  const reasons = ['event_loop_stall', 'window_error', 'window_error'];
+  for (const item of saved.queue) {
+    if (item.type !== 'event') continue;
+    const error = item.payload.exception.values[0];
+    error.value = reasons.shift();
+    if (reasons.length) error.stacktrace.frames = [];
+    delete item.payload.tags.app;
+    delete item.payload.tags.product_domain;
+  }
+  await writeFile(f.outbox, JSON.stringify(saved));
+  f.offline(false);
+  await f.restart('1.0.1');
+  assert.equal(f.events.length, 1);
+  assert.partialDeepStrictEqual(f.events[0].tags, {
+    app: 'desktop', product_domain: 'opentv', shell_version: '1.0.0',
+  });
 });
