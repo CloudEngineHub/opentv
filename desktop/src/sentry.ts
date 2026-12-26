@@ -89,15 +89,26 @@ export function createReporter(options: {
     });
   }
 
+  function retry() {
+    if (queue.length) sending ??= deliver().finally(() => { sending = undefined; });
+  }
+
   function send(type: Pending['type'], payload: object, id = randomUUID().replaceAll('-', '')) {
     if (!enabled()) return;
+    const previous = queue.slice();
     queue.push({ at: Date.now(), id, type, payload });
     if (queue.length > 20) {
-      const ordinary = queue.findIndex(entry => isError(entry) && !isBoundary(entry));
-      queue.splice(ordinary >= 0 ? ordinary : Math.max(0, queue.findIndex(isError)), 1);
+      // A session start is replaceable. A deduplicated fatal may be the only sample all day.
+      const victim = queue.find(entry => isError(entry) && !isBoundary(entry)) ?? queue.find(isError) ??
+        queue.find(entry => (entry.payload as { init?: boolean })?.init) ?? queue.find(entry => entry.type === 'session');
+      queue.splice(victim ? queue.indexOf(victim) : 0, 1);
     }
-    save();
-    sending ??= deliver().finally(() => { sending = undefined; });
+    if (!save() && type === 'event') {
+      queue.splice(0, queue.length, ...previous);
+      return false;
+    }
+    retry();
+    return true;
   }
 
   const session = sessionHealth(dir, release, channel, payload => send('session', payload));
@@ -133,8 +144,9 @@ export function createReporter(options: {
       if (!active) return;
       session.error(fatal);
       if ((!fatal && localOnly) || omitEvent(reason, fault.locations.length)) return;
-      const skipped = limit.admit(role, reason, fault, fatal);
-      if (skipped === undefined) return;
+      const admission = limit.admit(role, reason, fault, fatal);
+      if (!admission) return fatal ? retry() : undefined;
+      const { skipped, rollback } = admission;
       const event_id = randomUUID().replaceAll('-', '');
       const frames = fault.locations.map(({ file, line, column }) => ({
         filename: 'app:///' + file, abs_path: 'app:///' + file, lineno: line, colno: column, in_app: true,
@@ -143,7 +155,7 @@ export function createReporter(options: {
         type: 'sourcemap', code_file: 'app:///' + file, debug_id: ids[file],
       }));
       const timestamp = Date.now() / 1000;
-      send('event', {
+      const queued = send('event', {
         extra: skipped ? { suppressed_since_last_event: skipped } : undefined,
         event_id, timestamp, release, environment: channel, platform: 'javascript', level: fatal ? 'fatal' : 'error',
         fingerprint: !fatal && reason === 'unresponsive' ? [role, reason] : undefined,
@@ -156,6 +168,7 @@ export function createReporter(options: {
         exception: { values: [{ type: fault.name, value: reason, stacktrace: { frames } }] },
         debug_meta: { images }, breadcrumbs: breadcrumbs.slice(),
       }, event_id);
+      if (!queued) return rollback();
       breadcrumbs.push({ timestamp, category: role, message: reason });
       if (breadcrumbs.length > 50) breadcrumbs.shift();
     },

@@ -15,10 +15,11 @@ async function fixture(t: TestContext, endpoint?: string) {
   let status = 200;
   let offline = false;
   let version = '1.0.0';
+  let ready: Promise<void> | undefined;
   const order: string[] = [];
   const start = () => createReporter({
     dir, channel: 'stable', version, ids: {}, dsn: new URL('/1', 'https://example.invalid').href.replace('//', '//test@'),
-    allowed: () => true, hasDump: () => false,
+    ready, allowed: () => true, hasDump: () => false,
     transport: async (_, init) => {
       if (endpoint) return fetch(endpoint, init);
       const item = JSON.parse(String(init.body).split('\n')[2]);
@@ -32,6 +33,17 @@ async function fixture(t: TestContext, endpoint?: string) {
   let reporter = start();
   return {
     events, sessions, order, outbox: join(dir, 'stable', 'outbox.json'), file: join(dir, 'stable', 'error-limit.json'),
+    launch() { reporter = start(); },
+    crashBeforeReady() {
+      ready = new Promise<void>(() => {});
+      reporter = start();
+      reporter.capture('main', 'startup_failed', { name: 'Error', locations: [] }, 'ABCD-EFGH', true);
+      ready = undefined;
+    },
+    async gpu() {
+      reporter.capture('gpu', 'crashed', { name: 'Error', locations: [] }, 'ABCD-EFGH', true);
+      await reporter.flush();
+    },
     offline(value: boolean) { offline = value; },
     response(code: number) { status = code; },
     async restart(next = version) {
@@ -254,21 +266,109 @@ test('recovery sends sessions and crashes in order before one 429 from twelve pe
   assert.deepEqual(f.order, ['ok', 'fatal', 'crashed', 'ok', 'error']);
 });
 
-test('loopback collector bounds crash loops across restarts and upgrades until UTC midnight', async t => {
-  const levels: string[] = [];
-  let fail = false;
+async function collector(t: TestContext, receive: (item: {
+  level?: string; status?: string; event_id?: string; extra?: { suppressed_since_last_event: number };
+}) => number) {
   const server = createServer(async (req, res) => {
     let body = '';
     for await (const chunk of req) body += chunk;
-    const item = JSON.parse(body.split('\n')[2]);
-    levels.push(item.level ?? item.status);
-    res.writeHead(fail && item.level === 'fatal' ? 503 : 200).end();
+    res.writeHead(receive(JSON.parse(body.split('\n')[2]))).end();
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => server.close());
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  const f = await fixture(t, 'http://127.0.0.1:' + address.port);
+  return fixture(t, 'http://127.0.0.1:' + address.port);
+}
+
+for (const distinct of [1, 3]) {
+  test('ten failed crash launches recover all original fatal samples for fingerprint count ' + distinct, async t => {
+    let failures = 0;
+    let online = false;
+    let crashed = 0;
+    const delivered: string[] = [];
+    const f = await collector(t, item => {
+      if (!online) { failures++; return 503; }
+      if (item.level === 'fatal' && item.event_id) delivered.push(item.event_id);
+      if (item.status === 'crashed') crashed++;
+      return 200;
+    });
+    const ids = new Set<string>();
+    for (let i = 0; i < 10; i++) {
+      t.mock.timers.tick(61_000);
+      f.launch();
+      await f.capture(i % distinct + 1, true);
+      const { queue } = JSON.parse(await readFile(f.outbox, 'utf8'));
+      assert.ok(queue.length <= 20);
+      for (const entry of queue) if (entry.payload.level === 'fatal') ids.add(entry.id);
+    }
+    assert.equal(failures, 10);
+    assert.equal(ids.size, distinct);
+    online = true;
+    t.mock.timers.tick(61_000);
+    await f.restart();
+    assert.equal(crashed, 10);
+    assert.deepEqual(delivered, [...ids]);
+    await f.capture(1, true);
+    assert.deepEqual(delivered, [...ids]);
+  });
+}
+
+test('a pre-ready startup crash is saved synchronously and delivered on the next launch', async t => {
+  const f = await fixture(t);
+  f.crashBeforeReady();
+  assert.deepEqual(f.order, []);
+  await f.restart();
+  assert.deepEqual(f.order, ['ok', 'fatal', 'crashed', 'ok']);
+});
+
+test('a repeated GPU crash retries the original sample after connectivity returns', async t => {
+  const f = await fixture(t);
+  f.offline(true);
+  await f.gpu();
+  f.offline(false);
+  await f.gpu();
+  assert.deepEqual(f.order, ['ok', 'fatal']);
+});
+
+test('an outbox write failure does not suppress a matching crash after storage recovers', async t => {
+  const f = await fixture(t);
+  await f.restart();
+  await mkdir(f.outbox + '.tmp');
+  f.offline(true);
+  await f.gpu();
+  await rm(f.outbox + '.tmp', { recursive: true });
+  f.offline(false);
+  await f.restart();
+  await f.gpu();
+  assert.equal(f.events.length, 1);
+});
+
+test('exhausted fatal attempts preserve suppressed counts for the next deliverable event', async t => {
+  const counts: number[] = [];
+  const f = await collector(t, item => {
+    if (item.level === 'fatal') return 503;
+    if (item.level === 'error') counts.push(item.extra?.suppressed_since_last_event ?? 0);
+    return 200;
+  });
+  await f.capture(1, true);
+  for (let i = 0; i < 6; i++) {
+    t.mock.timers.tick(61_000);
+    await f.restart();
+  }
+  await f.capture(1, true);
+  await f.capture(2, true);
+  await f.capture(3);
+  assert.deepEqual(counts, [3]);
+});
+
+test('loopback collector bounds crash loops across restarts and upgrades until UTC midnight', async t => {
+  const levels: string[] = [];
+  let fail = false;
+  const f = await collector(t, item => {
+    levels.push(item.level ?? item.status ?? '');
+    return fail && item.level === 'fatal' ? 503 : 200;
+  });
   const count = (level: string) => levels.filter(entry => entry === level).length;
   for (let i = 1; i <= 30; i++) await f.capture(i);
   for (let i = 1; i <= 10; i++) await f.capture(i, false, false, true);
