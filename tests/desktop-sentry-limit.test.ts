@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { createReporter } from '../desktop/src/sentry.ts';
 
@@ -77,22 +77,90 @@ test('daily fingerprints survive a restart while release health counts all error
   assert.equal(f.events.at(-1)?.extra?.suppressed_since_last_event, 2);
 });
 
-test('invalid limit records recover to a bounded day', async t => {
+async function captureAll(f: Awaited<ReturnType<typeof fixture>>) {
+  await f.capture(1, true);
+  await f.capture(2);
+  await f.capture(3, false, false, true);
+}
+
+test('corruption blocks all event groups through upgrades until the next UTC day', async t => {
   const f = await fixture(t);
-  await f.restart();
-  for (const record of ['{', '{"day":"bad","attempts":-3,"suppressed":"private"}',
-    JSON.stringify({ day: Math.floor(Date.now() / 86400000), release: 'opendesign-tv-desktop@1.0.0', ordinary: { seen: [null], attempts: 'bad' }, suppressed: -1 })]) {
+  await f.capture(1, true);
+  assert.equal(f.events.length, 1);
+  const valid = JSON.parse(await readFile(f.file, 'utf8'));
+  for (const record of ['{', 'null', '{}', JSON.stringify({ ...valid, day: 'bad' }),
+    JSON.stringify({ ...valid, release: 'broken' }),
+    JSON.stringify({ ...valid, ordinary: { seen: [null], attempts: 0 } }),
+    JSON.stringify({ ...valid, fatal: { seen: [], attempts: -1 } }),
+    JSON.stringify({ ...valid, boundary: null }), JSON.stringify({ ...valid, suppressed: -1 })]) {
+    t.mock.timers.tick(61_000);
     await writeFile(f.file, record);
     await f.restart();
-    const before = f.events.length;
-    for (let i = 0; i < 16; i++) {
-      t.mock.timers.tick(61_000);
-      await f.capture(i);
-      await f.capture(i);
-    }
-    assert.equal(f.events.length - before, 12);
-    assert.equal(f.events[before].extra, undefined);
+    await captureAll(f);
+    assert.equal(JSON.parse(await readFile(f.file, 'utf8')).day, valid.day);
   }
+  await f.restart('1.0.1');
+  await captureAll(f);
+  assert.equal(f.events.length, 1);
+  assert.equal(f.sessions.filter(s => s.status === 'crashed').length, 10);
+  t.mock.timers.tick(3_600_000);
+  await f.restart();
+  await captureAll(f);
+  assert.deepEqual(f.events.map(item => item.level), ['fatal', 'fatal', 'error', 'error']);
+});
+
+test('repeated corruption before each launch never releases a crash loop', async t => {
+  const f = await fixture(t);
+  await f.restart();
+  for (let i = 0; i < 8; i++) {
+    t.mock.timers.tick(61_000);
+    await writeFile(f.file, '{');
+    await f.restart();
+    await f.capture(1, true);
+  }
+  assert.equal(f.events.length, 0);
+});
+
+for (const suffix of ['', '.tmp']) {
+  test('a directory blocking the limit ' + (suffix ? 'write' : 'read') + ' prevents delivery', async t => {
+    const f = await fixture(t);
+    await f.restart();
+    await mkdir(f.file + suffix);
+    for (let i = 0; i < 8; i++) {
+      t.mock.timers.tick(61_000);
+      await f.restart();
+      await captureAll(f);
+    }
+    assert.equal(f.events.length, 0);
+    assert.equal(f.sessions.filter(s => s.status === 'crashed').length, 7);
+  });
+}
+
+for (const failure of ['corrupt record', 'daily write', 'minute write']) {
+  test('replay stops on a failed budget check: ' + failure, async t => {
+    const f = await fixture(t);
+    f.offline(true);
+    await captureAll(f);
+    if (failure === 'corrupt record') await writeFile(f.file, '{');
+    else if (failure === 'daily write') await mkdir(f.file + '.tmp');
+    else await mkdir(join(dirname(f.file), 'attempts.json.tmp'));
+    f.offline(false);
+    await f.restart();
+    assert.equal(f.events.length, 0);
+    assert.deepEqual(f.sessions.map(s => s.status), ['ok', 'crashed', 'ok']);
+  });
+}
+
+test('a valid pre-fatal record keeps its ordinary fingerprints and allows the first crash', async t => {
+  const f = await fixture(t);
+  await f.capture(1);
+  const legacy = JSON.parse(await readFile(f.file, 'utf8'));
+  delete legacy.fatal;
+  await writeFile(f.file, JSON.stringify(legacy));
+  await f.restart();
+  await f.capture(1);
+  await f.capture(1, true);
+  assert.deepEqual(f.events.map(e => e.level), ['error', 'fatal']);
 });
 
 test('a rate-limited error does not replay ahead of a crash or session', async t => {
