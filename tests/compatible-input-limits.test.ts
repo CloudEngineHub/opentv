@@ -110,7 +110,7 @@ test('video preflight counts planned references before upstream image submission
 });
 
 async function frameWorkflow(t: TestContext, limit: number | null) {
-  const { studio, providerId, model, project, canvas } = await setup(t, limit);
+  const { studio, providerId, model, project, canvas, inputAssets } = await setup(t, limit);
   const ids = [project.id, canvas.id] as const;
   const adapter = createWorkflowProviderAdapter(studio.providers);
   const calls: string[] = [];
@@ -118,13 +118,15 @@ async function frameWorkflow(t: TestContext, limit: number | null) {
     calls.push(prompt);
     return { outputs: [{ buffer: makeValidPng(calls.length), mimeType: 'image/png' }], model };
   });
-  t.mock.method(adapter, 'generateVideo', async ({ mode }: { mode: string }) => {
+  const references: string[][] = [];
+  t.mock.method(adapter, 'generateVideo', async ({ mode, referenceImagePaths }: { mode: string; referenceImagePaths: string[] }) => {
     calls.push(mode);
+    references.push(referenceImagePaths);
     return { outputs: [{ buffer: VALID_MP4_BUFFER, mimeType: 'video/mp4' }], model: 'clip' };
   });
   const executor = new WorkflowExecutor(studio.store, adapter);
-  const image = async (prompt: string, batchCount: number) => (await studio.store.addNode(...ids, {
-    type: 'image', data: { providerId, model, prompt, batchCount, mode: 'text-to-image' },
+  const image = async (prompt: string, batchCount: number, mode = 'text-to-image') => (await studio.store.addNode(...ids, {
+    type: 'image', data: { providerId, model, prompt, batchCount, mode },
   })).node.id;
   const video = async (source: string, mode: string) => {
     const { node } = await studio.store.addNode(...ids, { type: 'video', data: {
@@ -134,12 +136,39 @@ async function frameWorkflow(t: TestContext, limit: number | null) {
       targetHandle: mode === 'image-to-video' ? 'first_frame' : 'ref_image' });
     return node.id;
   };
-  return { calls, image, video, run: (stopOnError: boolean) =>
+  const lock = async (refAssetPath?: string, refNodeId?: string) => {
+    await studio.store.updateProject(project.id, { entities: [{ id: 'hero', name: 'Hero', kind: 'character',
+      description: '', visualPrompt: '', refAssetPath, refNodeId }] });
+    await studio.store.updateCanvas(...ids, { consistencyLock: { locked: true, characterIds: ['hero'] } });
+  };
+  return { calls, references, image, video, lock, inputAssets, store: studio.store, ids, providerId, run: (stopOnError: boolean) =>
     executor.runWorkflow(...ids, { all: true, stopOnError, concurrency: 1 }) };
 }
 
 const frameError = /Supply one first frame or a separate set of reference images/;
 for (const stop of [true, false]) {
+  test(`distinct locked character conflicts before first frame generation (stopOnError=${stop})`, async t => {
+    const { calls, image, video, lock, inputAssets, run } = await frameWorkflow(t, 4);
+    await video(await image('Still', 1), 'image-to-video');
+    await lock(inputAssets[0].relativePath);
+    if (stop) await assert.rejects(run(stop), frameError);
+    else assert.match((await run(stop)).job.error ?? '', frameError);
+    assert.deepEqual(calls, []);
+  });
+
+  test(`a locked character used as the first frame counts once (stopOnError=${stop})`, async t => {
+    const { calls, references, store, ids, providerId, lock, inputAssets, run } = await frameWorkflow(t, 4);
+    await store.addNode(...ids, { type: 'video', data: {
+      providerId, model: 'clip', prompt: 'Rain', mode: 'image-to-video', inputAssets: [inputAssets[0]],
+    } });
+    await lock(inputAssets[0].relativePath);
+    const { job } = await run(stop);
+    assert.equal(job.status, 'completed', job.error);
+    assert.deepEqual(calls, ['image-to-video']);
+    assert.equal(references[0].length, 1);
+    assert.ok(references[0][0].endsWith(inputAssets[0].relativePath));
+  });
+
   for (const limit of [4, null]) {
     test(`compatible first frame rejects a batch before generation (limit=${limit}, stopOnError=${stop})`, async t => {
       const { calls, image, video, run } = await frameWorkflow(t, limit);
@@ -164,6 +193,32 @@ for (const stop of [true, false]) {
     assert.deepEqual(calls.sort(), ['Batch', 'Batch', 'Still', 'image-to-video', 'reference-to-video']);
   });
 }
+
+test('a surviving reference video keeps its locked sheet when the wired first frame fails', async t => {
+  const { calls, references, image, video, lock, store, ids, providerId, run } = await frameWorkflow(t, 4);
+  const sheet = await image('Sheet', 2);
+  await video(sheet, 'image-to-video');
+  await lock(undefined, sheet);
+  await store.addNode(...ids, { type: 'video', data: {
+    providerId, model: 'clip', prompt: 'Rain', mode: 'reference-to-video',
+  } });
+  const { job, canvas } = await run(false);
+  assert.match(job.error ?? '', frameError);
+  assert.deepEqual(calls, ['Sheet', 'Sheet', 'reference-to-video']);
+  const outputs = canvas.nodes.find(n => n.id === sheet)!.data.outputAssets!;
+  assert.equal(references[0].length, 2);
+  for (const output of outputs) assert.ok(references[0].some(path => path.endsWith(output.relativePath)));
+});
+
+test('continuing skips the entire image chain feeding only an invalid first frame', async t => {
+  const { calls, image, video, store, ids, run } = await frameWorkflow(t, 4);
+  const source = await image('Source', 1);
+  const target = await image('Batch', 2, 'image-to-image');
+  await store.connectNodes(...ids, { source, target });
+  await video(target, 'image-to-video');
+  assert.match((await run(false)).job.error ?? '', frameError);
+  assert.deepEqual(calls, []);
+});
 
 test('continuing preserves independent and shared images while skipping unused batches', async t => {
   const { calls, image, video, run } = await frameWorkflow(t, 4);

@@ -118,7 +118,7 @@ import { implicitVideoModel, matchMedia, mediaRequest, missingMediaModel, reques
 import { DEFAULT_FAL_QUEUE_URL, falCatalogUrl, generateFalMedia, listFalModels } from './fal.ts';
 import { LOCAL_CODING_AGENT_PROVIDER_ID, parseLocalCodingAgentId } from '../../shared/local-agent-models.ts';
 import type { VideoOrderUpdate } from './media-recovery.ts';
-import { preflightWorkflowVideo, confirmedSyncRequest, assertFrameInputs, assertLipsyncAudioSupport, canResolveCompatibleVideo, checkCompatibleLimits, checkProviderSupport, endpointChanged, isConfigured, localFallback, pinnedCompatibleVideo, sanitizeProviderForClient, withDefaultKey } from './provider-support.ts';
+import { preflightSyncVideo, confirmedSyncRequest, assertFrameInputs, assertLipsyncAudioSupport, canResolveCompatibleVideo, checkCompatibleLimits, checkProviderSupport, endpointChanged, isConfigured, localFallback, pinnedCompatibleVideo, sanitizeProviderForClient, withDefaultKey } from './provider-support.ts';
 import { localH3Model, routedH3Model } from './local-video-models.ts';
 import { saveLocalMedia } from './local-media-save.ts';
 import { unavailableLocalImage } from './local-image.ts';
@@ -3290,7 +3290,7 @@ export function createWorkflowProviderAdapter(service: ProviderService = getProv
         { mode: context?.mode ?? data.mode, hasReferenceImages: context?.hasReferenceImages ?? false });
       return binding.provider.kind === 'opendesign-account';
     },
-    preflightWorkflowVideo: preflightWorkflowVideo.bind(null, service),
+    preflightSyncVideo: preflightSyncVideo.bind(null, service),
     implicitVideoModel: implicitVideoModel.bind(null, service, buildUnavailableModelError),
     usesCompatibleVideo: (node: CanvasNode) => usesCompatibleVideo(service, node),
     withWorkflowAccount: <T>(run: () => Promise<T>) => service.withWorkflowAccount(undefined, run),

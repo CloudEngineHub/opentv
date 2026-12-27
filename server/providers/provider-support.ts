@@ -7,7 +7,7 @@ import type { CanvasNode, CanvasNodeData, ProviderConfig, ProviderEndpointExpect
 import { compatibleCatalog } from '../../shared/compatible-capabilities.ts';
 import { compatibleVideoProtocol } from '../../shared/compatible-provider.ts';
 import { currentGeneration } from '../generation-tracking.ts';
-import { MissingProviderCredentialsError, ModelUnavailableError } from './errors.ts';
+import { ImageLimitError, MissingProviderCredentialsError, ModelUnavailableError } from './errors.ts';
 import { detectLocalVideoEngine } from './local-video.ts';
 import { providerH3Model } from './local-video-models.ts';
 import { LocalImageError, unavailableLocalImage } from './local-image.ts';
@@ -73,7 +73,7 @@ function requireSyncConsent(model: ModelDescriptor, provider: ProviderConfig | u
 
 // In continue-on-error workflows ordinary input and configuration errors belong
 // to the individual node. Only a resolved Sync route needs a workflow-wide check.
-export async function preflightWorkflowVideo(service: ProviderService, { data }: CanvasNode, context: ResolveModelContext,
+export async function preflightSyncVideo(service: ProviderService, { data }: CanvasNode, context: ResolveModelContext,
   signal?: AbortSignal) {
   const providers = await service.listProviders();
   if (!providers.some(p => p.enabled && p.kind === 'openai-compatible' &&
@@ -84,10 +84,6 @@ export async function preflightWorkflowVideo(service: ProviderService, { data }:
         error instanceof NodeValidationError) return;
     throw error;
   });
-  if (binding?.model.compatible?.protocol === 'openai-videos' && context.videoInputs) {
-    const { compatibleFrameError } = await import('./compatible-video.ts');
-    return compatibleFrameError(binding.model, context.mode, context.videoInputs);
-  }
   if (binding?.model.compatible?.protocol !== 'sync-lipsync') return;
   const { assertCompatibleFrameMode } = await import('./compatible-video.ts');
   assertCompatibleFrameMode(binding.model, context);
@@ -130,14 +126,16 @@ export function checkCompatibleLimits(model: ModelDescriptor, input: {
   image?: string | Buffer; lastImage?: string | Buffer; referenceImages?: (string | Buffer)[]; video?: string | Buffer;
 }) {
   const limits = model.compatible?.declared;
-  if (model.providerKind !== 'openai-compatible' || !limits) return;
+  if (model.providerKind !== 'openai-compatible') return;
+  // Discovery reports zero for a mode it does not support. Mode checks explain that better.
+  const maxImages = limits?.maxInputImages ?? (model.modality === 'video' && model.capabilities?.maxInputImages || undefined);
   const { image, lastImage, referenceImages = [], video } = input;
   const count = Number(!!image) + Number(!!lastImage) +
     referenceImages.filter(ref => ref !== image && ref !== lastImage).length;
-  if (limits.maxInputImages !== undefined && count > limits.maxInputImages) {
-    throw new ModelUnavailableError(model.id, `${model.id} supports at most ${limits.maxInputImages} input images.`);
+  if (maxImages !== undefined && count > maxImages) {
+    throw new ImageLimitError(model.id, `${model.id} supports at most ${maxImages} input images.`);
   }
-  if (video && limits.maxInputVideos === 0) {
+  if (video && limits?.maxInputVideos === 0) {
     throw new ModelUnavailableError(model.id, `${model.id} does not support input videos.`);
   }
 }

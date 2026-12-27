@@ -68,7 +68,7 @@ export function compatibleEditRequest(model: ModelDescriptor, opts: VideoGenerat
   const styles = inputs?.styles ?? opts.referenceImages ?? [];
   if (inputs?.missingStyle || (styles.length && (!model.compatible?.declared?.supportsVideoEditImages ||
       !model.supportsReferenceImages || styles.length > (model.capabilities?.maxInputImages ?? 0)))) {
-    throw new NodeValidationError('Compatible video model does not support these style images.');
+    throw new NodeValidationError('Compatible video model does not support these style images.', 'video_ref_unsupported');
   }
   checkVideoParameters(opts, NodeValidationError);
   return { ...opts, mode: edit, video: opts.video, referenceImages: styles, duration: undefined,
@@ -123,12 +123,6 @@ const frameInputError = 'Check video inputs. Supply one first frame or a separat
 // The workflow includes the direct first frame in the merged reference list.
 function hasExtraFrame({ image, referenceImages }: Pick<VideoGenerationRequest, 'image' | 'referenceImages'>) {
   return referenceImages?.some(ref => ref !== image);
-}
-
-export function compatibleFrameError(model: ModelDescriptor, mode?: string,
-  inputs?: Pick<VideoGenerationRequest, 'image' | 'referenceImages'>) {
-  if (model.compatible?.protocol === 'openai-videos' && mode === 'image-to-video' &&
-      inputs?.image && hasExtraFrame(inputs)) return frameInputError;
 }
 
 function videoInputs(opts: Options) {
@@ -265,8 +259,9 @@ async function download(url: string, apiKey: string | undefined, signal: AbortSi
 export function assertCompatibleFrameMode(model: ModelDescriptor,
   inputs: Pick<VideoGenerationRequest, 'mode' | 'frameIssue' | 'aspectRatio' | 'image' | 'referenceImages'>) {
   const { mode, frameIssue: issue, aspectRatio } = inputs;
-  const error = compatibleFrameError(model, mode, inputs);
-  if (error) throw new NodeValidationError(error, 'video_frame_reference_conflict');
+  if (model.compatible?.protocol === 'openai-videos' && mode === 'image-to-video' && inputs.image && hasExtraFrame(inputs)) {
+    throw new NodeValidationError(frameInputError, 'video_frame_reference_conflict');
+  }
   if (model.compatible?.protocol === 'sync-lipsync' && canonicalizeVideoMode(mode) !== 'lipsync') {
     throw new NodeValidationError(validationMessage('video_lipsync_model_conflict', 'en-US'), 'video_lipsync_model_conflict');
   }
