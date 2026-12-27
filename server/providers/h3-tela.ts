@@ -1,5 +1,5 @@
 import { localImageFetch } from './local-image.ts';
-import { localImageDownloadInit, readLocalImageDownload, readLocalImageOutputs } from './local-image-output.ts';
+import { downloadLocalImage, readLocalImageOutputs } from './local-image-output.ts';
 import { localModelCount } from './local-probe.ts';
 import { localResponseError } from './local-diagnostics.ts';
 import { localVideoJobState } from './local-video-job.ts';
@@ -467,12 +467,12 @@ export async function generateViaTelaImage(
     signal: withTimeout(opts.signal, 120_000),
   });
 
-  const outputs = await readLocalImageOutputs(res, async url => {
+  const outputs = await readLocalImageOutputs(res, url => {
     const dlUrl = new URL(url, `${rootUrl}/`).toString();
-    const init = await localImageDownloadInit(buildHeaders(opts.apiKey), withTimeout(opts.signal, 60_000));
-    const dl = await fetch(dlUrl, init);
-    if (!dl.ok) throw localResponseError(dl.status, `Failed to download Tela image (${dl.status})`, 'output');
-    return readLocalImageDownload(dl, dlUrl, init.signal);
+    return downloadLocalImage(dlUrl, {
+      headers: buildHeaders(opts.apiKey),
+      signal: withTimeout(opts.signal, 60_000),
+    }, 'Tela');
   });
   return { outputs };
 }
