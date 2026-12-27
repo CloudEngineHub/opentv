@@ -1,4 +1,3 @@
-import { Dispatcher1Wrapper, getGlobalDispatcher, interceptors } from 'undici';
 import { localFailure } from './local-diagnostics.ts';
 import { localImageMime } from './local-image-format.ts';
 import type { LocalMediaOutput } from './local-video.ts';
@@ -24,7 +23,8 @@ function invalidOutput() {
   }), 'output');
 }
 
-export function localImageDownloadInit(headers: Record<string, string>, signal: AbortSignal) {
+export async function localImageDownloadInit(headers: Record<string, string>, signal: AbortSignal) {
+  const { Dispatcher1Wrapper, getGlobalDispatcher, interceptors } = (await import('undici')).default;
   // Fetch flushes gzip at EOF even without a trailer. Decode strictly before
   // fetch can turn an unfinished stream into a successful partial image.
   const dispatcher = new Dispatcher1Wrapper(getGlobalDispatcher().compose(interceptors.decompress()));

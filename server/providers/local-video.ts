@@ -868,7 +868,7 @@ export async function generateLocalImage(
     });
     const outputs = await readLocalImageOutputs(res, async url => {
       const dlUrl = new URL(url, `${baseUrl}/`).toString();
-      const init = localImageDownloadInit(buildAuthHeaders(opts.apiKey), withTimeout(opts.signal, 60_000));
+      const init = await localImageDownloadInit(buildAuthHeaders(opts.apiKey), withTimeout(opts.signal, 60_000));
       const dl = await fetch(dlUrl, init);
       if (!dl.ok) throw localResponseError(dl.status, `Failed to download local image (${dl.status})`, 'output');
       return readLocalImageDownload(dl, dlUrl, init.signal);
