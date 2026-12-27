@@ -47,14 +47,6 @@ const SLOW_TEST_ORDER = new Map([
   'tests/opend-7072-quick-connect.test.ts',
   'tests/seo-brand.test.ts',
   'tests/agent-models/account-text.test.ts',
-  // Long Node files. Started alphabetically, one of them would run on alone after the rest finish.
-  'tests/video-batch-crash.test.ts',
-  'tests/project-migration.test.ts',
-  'tests/image-batch-crash.test.ts',
-  'tests/image-batches.test.ts',
-  'tests/opendesign-video-concurrency-queue.test.ts',
-  'tests/projects-location.test.ts',
-  'tests/video-order-model-switch.test.ts',
 ].map((file, index) => [file, index]));
 
 const BROWSER_TEST_PATTERN = /launchBrowser|puppeteer|CHROME_PATH|web\/dist|WEB_DIST|'web',\s*'dist'/;
