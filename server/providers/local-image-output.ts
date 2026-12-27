@@ -1,3 +1,4 @@
+import type { Dispatcher } from 'undici';
 import { localFailure } from './local-diagnostics.ts';
 import { localImageMime } from './local-image-format.ts';
 import type { LocalMediaOutput } from './local-video.ts';
@@ -17,26 +18,40 @@ export function invalidLocalImage(buffer: Buffer) {
   return /^(?:\{|\[|<!doctype\s+html\b|<(?:html|head|body|title|h[1-6]|error)\b)/i.test(content);
 }
 
-function invalidOutput() {
-  return localFailure(Object.assign(new Error('Local generation completed without usable image output'), {
+function invalidOutput(cause?: unknown) {
+  return localFailure(Object.assign(new Error('Local generation completed without usable image output', { cause }), {
     code: 'LOCAL_OUTPUT_INVALID',
   }), 'output');
 }
 
 export async function localImageDownloadInit(headers: Record<string, string>, signal: AbortSignal) {
-  const { Dispatcher1Wrapper, getGlobalDispatcher, interceptors } = (await import('undici')).default;
+  const { DecoratorHandler, Dispatcher1Wrapper, getGlobalDispatcher, interceptors } = (await import('undici')).default;
+  const unsupported = new AbortController();
+  // Undici can finish a decoder chain before the inner stream validates its
+  // trailer. Reject stacked encodings before decompress removes the headers.
+  const singleEncoding: Dispatcher.DispatcherComposeInterceptor = dispatch => (opts, handler) => {
+    const guard: Dispatcher.DispatchHandler = new DecoratorHandler(handler);
+    guard.onResponseStart = (controller, status, headers, message) => {
+      if (status >= 200 && status < 300 && String(headers['content-encoding']).includes(',')) {
+        unsupported.abort(invalidOutput());
+        return;
+      }
+      handler.onResponseStart?.(controller, status, headers, message);
+    };
+    return dispatch(opts, guard);
+  };
   // Fetch flushes gzip at EOF even without a trailer. Decode strictly before
   // fetch can turn an unfinished stream into a successful partial image.
-  const dispatcher = new Dispatcher1Wrapper(getGlobalDispatcher().compose(interceptors.decompress()));
-  return { headers, signal, dispatcher };
+  const dispatcher = new Dispatcher1Wrapper(getGlobalDispatcher().compose(singleEncoding, interceptors.decompress()));
+  return { headers, signal: AbortSignal.any([signal, unsupported.signal]), dispatcher };
 }
 
 export async function readLocalImageDownload(
   response: Response, sourceUrl: string, signal: AbortSignal,
 ): Promise<LocalMediaOutput> {
-  const bytes = await response.arrayBuffer().catch(() => {
+  const bytes = await response.arrayBuffer().catch(cause => {
     signal.throwIfAborted();
-    throw invalidOutput();
+    throw invalidOutput(cause);
   });
   return {
     buffer: Buffer.from(bytes),

@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { gzipSync } from 'node:zlib';
+import { brotliCompressSync, deflateSync, gzipSync } from 'node:zlib';
 import { localDiagnostics } from '../server/providers/local-diagnostics.ts';
 import { createWorkflowProviderAdapter, ProviderService } from '../server/providers/store.ts';
 import { ProjectStore } from '../server/projects/store.ts';
@@ -28,13 +28,14 @@ for (const engine of ['sglang', 'tela'] as const) {
     let data: unknown = [];
     const blue = makeValidPng(0, 0, 255, 512, 512);
     const gzip = gzipSync(blue);
+    let encoding: string | string[] = 'gzip';
     let compressed = gzip;
     let download: Buffer = Buffer.from('\uFEFF <!-- proxy --> <!-- gateway --> <!DOCTYPE html><html>private-detail</html>');
     const server = createServer((req, res) => {
       req.resume();
       if (req.url === '/redirect') return res.writeHead(302, { Location: '/gzip' }).end();
       if (req.url === '/gzip') return res.writeHead(200, {
-        'Content-Type': 'image/png', 'Content-Encoding': 'gzip', 'Content-Length': compressed.length,
+        'Content-Type': 'image/png', 'Content-Encoding': encoding, 'Content-Length': compressed.length,
         'Content-Range': `bytes 0-${compressed.length - 1}/${compressed.length}`,
       }).end(compressed);
       if (req.url === '/chunked') {
@@ -98,13 +99,29 @@ for (const engine of ['sglang', 'tela'] as const) {
     for (const batch of [[{ url: '/gzip' }], pair]) {
       data = batch;
       for (compressed of [gzip.subarray(0, gzip.length / 2), gzip.subarray(0, -1)]) {
-        await assert.rejects(run(), { code: 'LOCAL_OUTPUT_INVALID' });
+        await assert.rejects(run(), error => {
+          assert.ok(error instanceof Error && error.cause instanceof Error);
+          return 'code' in error && error.code === 'LOCAL_OUTPUT_INVALID';
+        });
         assert.deepEqual(await readFile(saveToPath), previous);
         assert.deepEqual(await readFile(second), previous);
       }
     }
 
     data = pair;
+    const truncated = gzip.subarray(0, gzip.length / 2);
+    for (const [outer, wrap] of Object.entries({ gzip: gzipSync, br: brotliCompressSync, deflate: deflateSync })) {
+      // Repeated header fields also describe a single encoding chain.
+      encoding = outer === 'br' ? ['gzip', outer] : 'gzip, ' + outer;
+      compressed = wrap(truncated);
+      await assert.rejects(run(), { code: 'LOCAL_OUTPUT_INVALID' });
+      assert.deepEqual(await readFile(saveToPath), previous);
+      assert.deepEqual(await readFile(second), previous);
+      await assert.rejects(runNode());
+      assert.deepEqual(await store.listAssets(project.id), []);
+    }
+
+    encoding = 'gzip';
     compressed = gzip;
     const retry = await run();
     assert.deepEqual(retry.outputs.map(output => output.buffer), [first, blue]);
