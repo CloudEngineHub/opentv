@@ -1064,7 +1064,7 @@ export class ProjectStore {
 
     this.notifyWrite(project.id);
     if (patch.nodes) await this.archiveRemovedTakes(project, existing.nodes, updated.nodes);
-    await this.saves.save(project, absPath, updated, options?.onCanvasCommit);
+    await this.saves.save(project, absPath, updated, () => options?.onCanvasCommit?.(updated));
 
     return updated;
   }
