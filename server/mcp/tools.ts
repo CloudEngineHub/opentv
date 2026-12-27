@@ -321,6 +321,26 @@ function rememberCurrent(deps: McpDeps, projectId: string, canvasId?: string): v
   if (canvasId) deps.state.currentCanvasId = canvasId;
 }
 
+function reportCanvasCommit(deps: McpDeps, canvas: CanvasDocument, node?: CanvasNode): void {
+  deps.onCanvasCommit?.(canvas);
+  rememberCurrent(deps, canvas.projectId, canvas.id);
+  if (node) {
+    emitEvent({
+      type: 'node:updated',
+      projectId: canvas.projectId,
+      canvasId: canvas.id,
+      nodeId: node.id,
+      payload: { node },
+    });
+  }
+  emitEvent({
+    type: 'canvas:updated',
+    projectId: canvas.projectId,
+    canvasId: canvas.id,
+    payload: { canvas },
+  });
+}
+
 export function resolveDefaultDimensions(aspectRatio: AspectRatio | undefined): {
   width: number;
   height: number;
@@ -1455,14 +1475,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         },
         args.expectedRevision ? { expectedRevision: String(args.expectedRevision) } : undefined,
       );
-      deps.onCanvasCommit?.(canvas);
-      rememberCurrent(deps, canvas.projectId, canvas.id);
-      emitEvent({
-        type: 'canvas:updated',
-        projectId: canvas.projectId,
-        canvasId: canvas.id,
-        payload: { canvas },
-      });
+      reportCanvasCommit(deps, canvas);
       return {
         node,
         canvasId: canvas.id,
@@ -1725,21 +1738,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         },
         expectedRevision ? { expectedRevision } : undefined,
       );
-      deps.onCanvasCommit?.(canvas);
-      rememberCurrent(deps, canvas.projectId, canvas.id);
-      emitEvent({
-        type: 'node:updated',
-        projectId: canvas.projectId,
-        canvasId: canvas.id,
-        nodeId: node.id,
-        payload: { node },
-      });
-      emitEvent({
-        type: 'canvas:updated',
-        projectId: canvas.projectId,
-        canvasId: canvas.id,
-        payload: { canvas },
-      });
+      reportCanvasCommit(deps, canvas, node);
       return {
         node,
         canvasId: canvas.id,
@@ -1765,14 +1764,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         String(args.nodeId),
         args.expectedRevision ? { expectedRevision: String(args.expectedRevision) } : undefined,
       );
-      deps.onCanvasCommit?.(canvas);
-      rememberCurrent(deps, canvas.projectId, canvas.id);
-      emitEvent({
-        type: 'canvas:updated',
-        projectId: canvas.projectId,
-        canvasId: canvas.id,
-        payload: { canvas },
-      });
+      reportCanvasCommit(deps, canvas);
       return {
         ok: true,
         deletedNodeId: String(args.nodeId),
@@ -1810,14 +1802,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         },
         args.expectedRevision ? { expectedRevision: String(args.expectedRevision) } : undefined,
       );
-      deps.onCanvasCommit?.(canvas);
-      rememberCurrent(deps, canvas.projectId, canvas.id);
-      emitEvent({
-        type: 'canvas:updated',
-        projectId: canvas.projectId,
-        canvasId: canvas.id,
-        payload: { canvas },
-      });
+      reportCanvasCommit(deps, canvas);
       return {
         edge,
         canvasId: canvas.id,
@@ -1853,14 +1838,7 @@ export const OPENTV_MCP_TOOLS: McpToolDefinition[] = [
         },
         args.expectedRevision ? { expectedRevision: String(args.expectedRevision) } : undefined,
       );
-      deps.onCanvasCommit?.(canvas);
-      rememberCurrent(deps, canvas.projectId, canvas.id);
-      emitEvent({
-        type: 'canvas:updated',
-        projectId: canvas.projectId,
-        canvasId: canvas.id,
-        payload: { canvas },
-      });
+      reportCanvasCommit(deps, canvas);
       return {
         ok: true,
         canvasId: canvas.id,
