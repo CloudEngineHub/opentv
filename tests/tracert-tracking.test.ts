@@ -3483,7 +3483,8 @@ it('desktop crash loops share a bounded send budget across restarts and purge it
   }
   assert.equal(attempts, 20);
   const file = path.join(dir, 'stable', 'outbox.json');
-  assert.equal(JSON.parse(await readFile(file, 'utf8')).queue.length, 20);
+  // A full outbox drops its oldest finished session as a pair, leaving nine pairs and the current start.
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).queue.length, 19);
   consent = false;
   createReporter(options).sync();
   assert.equal(existsSync(file), false);
