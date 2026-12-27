@@ -194,6 +194,28 @@ for (const stop of [true, false]) {
   });
 }
 
+test('a failed first-frame rerun saves the error alongside the previous video take', async t => {
+  const { calls, image, video, lock, store, ids, run } = await frameWorkflow(t, 4);
+  const sheet = await image('Sheet', 1);
+  const shot = await video(sheet, 'image-to-video');
+  await lock(undefined, sheet);
+  const savedShot = async () => (await store.getCanvas(...ids)).nodes.find(n => n.id === shot)!.data;
+  assert.equal((await run(false)).job.status, 'completed');
+  const previous = await savedShot();
+  assert.equal(previous.status, 'completed');
+  assert.equal(previous.outputAssets?.length, 1);
+
+  await store.updateNode(...ids, sheet, { data: { batchCount: 2 } });
+  const { job } = await run(false);
+  assert.equal(job.status, 'error');
+  assert.match(job.error ?? '', frameError);
+  assert.deepEqual(calls, ['Sheet', 'image-to-video', 'Sheet', 'Sheet']);
+  const failed = await savedShot();
+  assert.equal(failed.status, 'error');
+  assert.match(failed.errorMessage ?? '', frameError);
+  assert.deepEqual(failed.outputAssets, previous.outputAssets);
+});
+
 test('a surviving reference video keeps its locked sheet when the wired first frame fails', async t => {
   const { calls, references, image, video, lock, store, ids, providerId, run } = await frameWorkflow(t, 4);
   const sheet = await image('Sheet', 2);
