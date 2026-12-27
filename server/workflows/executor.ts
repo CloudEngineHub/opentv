@@ -32,7 +32,7 @@ import { ExecutionReceipt, ExecutionRevision, isGuarded, type ExecutionOptions }
 import { clearFailedVideoReceipt, finishInterruptedBatch } from './receipt-protection.ts';
 import { MediaNodeBusyError, MissingProviderCredentialsError, pendingVideoStopsQueue, VideoPendingError } from '../providers/errors.ts';
 import { videoConfirmation, deliveryOrder, editReplacement, isVideoEditOrder, outstandingVideoOrder, recoveringJobId, restoreOnlyVideoOrder, videoOrderInputKey, videoOrderInputsChanged } from './video-orders.ts';
-import { bindExecutionProvider, requireUpscaleReview, validateBindings, validateInputMedia, type GenerationGateway, type NodeModelValidationContext } from './execution-provider.ts';
+import { bindExecutionProvider, plannedMediaContext, pruneUnusedImages, requireUpscaleReview, validateBindings, validateInputMedia, type GenerationGateway, type NodeModelValidationContext } from './execution-provider.ts';
 export type { GeneratedMediaOutput, NodeModelValidationContext } from './execution-provider.ts';
 import { atlasUpscalerId } from '../../shared/atlas-upscaler.ts';
 import { getDefaultNodeDimensions, markDownstreamStale } from '../../shared/canvas-graph.ts';
@@ -43,7 +43,7 @@ import { applyImageScenarioToPrompt } from '../../shared/image-scenarios.ts';
 import {
   applyNodeOverrides,
   audioGenerationPrompt,
-  canvasMediaInputs, connectedImageAssets, getOrderedIncomingEntries,
+  connectedImageAssets,
   explicitFrameIssue,
   formatWorkflowValidationIssue,
   isWorkflowSource,
@@ -3808,7 +3808,7 @@ export class WorkflowExecutor {
         (await import('../../shared/image-mask.ts')).hasPlannedMaskInput(initialCanvas, levels.flat(), project.entities)) {
       throw new NodeValidationError('Check the source and reattach the PNG mask.');
     }
-    const totalNodes = levels.reduce((acc, lvl) => acc + lvl.length, 0);
+    let totalNodes = levels.reduce((acc, lvl) => acc + lvl.length, 0);
     const requestedConcurrency = options.concurrency ?? 3;
     const concurrency = Number.isInteger(requestedConcurrency) ? Math.max(1, Math.min(4, requestedConcurrency)) : 3;
     for (const node of levels.flat()) if (!imageStates.get(node.id)?.lookup && !restoreOnlyVideoOrder(project, initialCanvas, node, this.store.mediaBatches)) requireUpscaleReview(node, options);
@@ -3825,6 +3825,7 @@ export class WorkflowExecutor {
     }
 
     const editSources = new Map<string, Blob>();
+    const videoFailures = new Map<string, string>();
     const validationContexts = new Map<string, NodeModelValidationContext>();
     if (totalNodes > 0) {
       try {
@@ -3836,22 +3837,16 @@ export class WorkflowExecutor {
           for (const original of batch) {
             const requested = applyNodeOverrides(original, { ...options.reviewedOverrides?.get(original.id) });
             if (!stopOnError && requested.type !== 'video') {
-              if (images && requested.type === 'image') {
-                // Only predict the route. Input validation still belongs to this node, not its siblings.
-                const incoming = getOrderedIncomingEntries(initialCanvas, requested.id);
-                validationContexts.set(requested.id, {
-                  mode: requested.data.mode || normalizeImageMode(requested.data.mode, requested.data.model),
-                  hasReferenceImages: canvasMediaInputs(requested, incoming, planned).imageEntries.length > 0,
-                });
-              }
+              if (images && requested.type === 'image') validationContexts.set(requested.id, plannedMediaContext(initialCanvas, requested, planned));
               continue;
             }
             if (imageStates.get(requested.id)?.lookup || restoreOnlyVideoOrder(project, initialCanvas, requested, this.store.mediaBatches)) continue;
             const { node, requiredProviderId } = bindExecutionProvider(requested, options);
             const syncBinding = options.expectedVideoSpecs?.[node.id]?.syncBinding;
             if (!stopOnError) {
-              await this.providers.preflightSyncVideo?.(node, { mode: resolveCanvasVideoMode(initialCanvas, node),
+              const issue = await this.providers.preflightWorkflowVideo?.(node, { ...plannedMediaContext(initialCanvas, node, planned),
                 requireProvider: !!requiredProviderId, syncBinding }, options.signal);
+              if (issue) videoFailures.set(node.id, issue);
               continue;
             }
             try {
@@ -3899,7 +3894,7 @@ export class WorkflowExecutor {
         throw error;
       }
     }
-
+    if (videoFailures.size) totalNodes -= pruneUnusedImages(levels, dependencies, videoFailures, recovering);
     if (options.jobId && this.cancelledJobs.has(options.jobId)) throw new Error('Job cancelled');
     const jobId = runId;
     const workflowIdempotencyKey = options.idempotencyKey?.trim() || jobId;
@@ -3987,12 +3982,17 @@ export class WorkflowExecutor {
         let ready: CanvasNode[] = [];
         for (const node of level) {
           signal.throwIfAborted();
+          const issue = videoFailures.get(node.id);
           // Propagate a failed dependency through the graph, even if a prior take exists.
-          if (!recovering(node) && incoming.get(node.id)?.some(id => unavailable.has(id))) {
+          if (!recovering(node) && (issue || incoming.get(node.id)?.some(id => unavailable.has(id)))) {
             unavailable.add(node.id);
-            nodeFailures.push({ nodeId: node.id, reason: 'skipped' });
+            nodeFailures.push({ nodeId: node.id, reason: issue ? 'other' : 'skipped' });
+            if (issue) {
+              failedNodes++;
+              failures.push(`${node.data.label} · ${issue}`);
+            }
             await this.setNodeStatus(project.id, initialCanvas.id, node.id, 'error', {
-              batchWarning: 0, errorMessage: '上游节点未完成，已跳过。请先重试失败的上游节点。',
+              batchWarning: 0, errorMessage: issue ?? '上游节点未完成，已跳过。请先重试失败的上游节点。',
             }, undefined, revision, jobId);
             videoReservations?.release(node.id);
             imageReservations?.release(node.id);

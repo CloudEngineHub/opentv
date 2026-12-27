@@ -73,7 +73,7 @@ function requireSyncConsent(model: ModelDescriptor, provider: ProviderConfig | u
 
 // In continue-on-error workflows ordinary input and configuration errors belong
 // to the individual node. Only a resolved Sync route needs a workflow-wide check.
-export async function preflightSyncVideo(service: ProviderService, { data }: CanvasNode, context: ResolveModelContext,
+export async function preflightWorkflowVideo(service: ProviderService, { data }: CanvasNode, context: ResolveModelContext,
   signal?: AbortSignal) {
   const providers = await service.listProviders();
   if (!providers.some(p => p.enabled && p.kind === 'openai-compatible' &&
@@ -84,6 +84,10 @@ export async function preflightSyncVideo(service: ProviderService, { data }: Can
         error instanceof NodeValidationError) return;
     throw error;
   });
+  if (binding?.model.compatible?.protocol === 'openai-videos' && context.videoInputs) {
+    const { compatibleFrameError } = await import('./compatible-video.ts');
+    return compatibleFrameError(binding.model, context.mode, context.videoInputs);
+  }
   if (binding?.model.compatible?.protocol !== 'sync-lipsync') return;
   const { assertCompatibleFrameMode } = await import('./compatible-video.ts');
   assertCompatibleFrameMode(binding.model, context);

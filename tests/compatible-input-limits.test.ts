@@ -5,9 +5,10 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { checkCompatibleLimits } from '../server/providers/provider-support.ts';
 import { compatibleCatalog } from '../shared/compatible-capabilities.ts';
-import { ModelUnavailableError } from '../server/providers/store.ts';
+import { WorkflowExecutor } from '../server/workflows/executor.ts';
+import { createWorkflowProviderAdapter, ModelUnavailableError } from '../server/providers/store.ts';
 import { createServer } from './fixtures/server.ts';
-import { makeValidPng } from './fixtures/media.ts';
+import { makeValidPng, VALID_MP4_BUFFER } from './fixtures/media.ts';
 
 test('frame references count once and the declared boundary is inclusive', () => {
   const [model] = compatibleCatalog({ providerId: 'studio', baseUrl: 'https://studio.invalid/v1' },
@@ -18,7 +19,7 @@ test('frame references count once and the declared boundary is inclusive', () =>
     { name: 'ModelUnavailableError', modelId: 'clip', message: /at most 2 input images/ });
 });
 
-async function setup(t: TestContext) {
+async function setup(t: TestContext, limit: number | null = 1) {
   const root = await mkdtemp(join(tmpdir(), 'opentv-compatible-limit-'));
   const studio = await createServer({
     configPath: join(root, 'config.json'), projectsDir: join(root, 'projects'), templatesPath: join(root, 'templates.json'),
@@ -36,7 +37,9 @@ async function setup(t: TestContext) {
     if (!String(url).endsWith('/models')) throw new Error('Unexpected media submission');
     return Response.json({ data: [
       { id: model },
-      { id: 'clip', type: 'video', capabilities: { max_reference_images: 1 } },
+      { id: 'clip', type: 'video', capabilities: {
+        max_reference_images: limit ?? undefined, supported_modes: ['image-to-video', 'reference-to-video'],
+      } },
     ] });
   });
   await studio.providers.upsertProvider({ id: 'opendesign-account', enabled: false });
@@ -48,7 +51,7 @@ async function setup(t: TestContext) {
     }, {
       id: 'clip', name: 'clip', displayName: 'clip', modality: 'video', providerId, providerKind: 'openai-compatible',
       costTier: 'standard', categories: [], compatible: { source: 'manual', protocol: 'openai-videos',
-        declared: { protocol: 'openai-videos', maxInputImages: 4 } },
+        declared: { protocol: 'openai-videos', maxInputImages: limit === null ? undefined : 4 } },
     }],
   });
   const { project, canvas } = await studio.store.createProject({ name: 'Reference limits' });
@@ -104,4 +107,72 @@ test('video preflight counts planned references before upstream image submission
   await assert.rejects(studio.executor.runWorkflow(...ids, { all: true, concurrency: 1 }),
     { name: 'ModelUnavailableError', modelId: 'clip', message: /at most 1 input images/ });
   assert.ok(calls.every(url => url.endsWith('/models')));
+});
+
+async function frameWorkflow(t: TestContext, limit: number | null) {
+  const { studio, providerId, model, project, canvas } = await setup(t, limit);
+  const ids = [project.id, canvas.id] as const;
+  const adapter = createWorkflowProviderAdapter(studio.providers);
+  const calls: string[] = [];
+  t.mock.method(adapter, 'generateImage', async ({ prompt }: { prompt: string }) => {
+    calls.push(prompt);
+    return { outputs: [{ buffer: makeValidPng(calls.length), mimeType: 'image/png' }], model };
+  });
+  t.mock.method(adapter, 'generateVideo', async ({ mode }: { mode: string }) => {
+    calls.push(mode);
+    return { outputs: [{ buffer: VALID_MP4_BUFFER, mimeType: 'video/mp4' }], model: 'clip' };
+  });
+  const executor = new WorkflowExecutor(studio.store, adapter);
+  const image = async (prompt: string, batchCount: number) => (await studio.store.addNode(...ids, {
+    type: 'image', data: { providerId, model, prompt, batchCount, mode: 'text-to-image' },
+  })).node.id;
+  const video = async (source: string, mode: string) => {
+    const { node } = await studio.store.addNode(...ids, { type: 'video', data: {
+      providerId, model: 'clip', prompt: 'Rain', mode,
+    } });
+    await studio.store.connectNodes(...ids, { source, target: node.id,
+      targetHandle: mode === 'image-to-video' ? 'first_frame' : 'ref_image' });
+    return node.id;
+  };
+  return { calls, image, video, run: (stopOnError: boolean) =>
+    executor.runWorkflow(...ids, { all: true, stopOnError, concurrency: 1 }) };
+}
+
+const frameError = /Supply one first frame or a separate set of reference images/;
+for (const stop of [true, false]) {
+  for (const limit of [4, null]) {
+    test(`compatible first frame rejects a batch before generation (limit=${limit}, stopOnError=${stop})`, async t => {
+      const { calls, image, video, run } = await frameWorkflow(t, limit);
+      const id = await video(await image('Batch', 2), 'image-to-video');
+      if (stop) {
+        await assert.rejects(run(stop), frameError);
+      } else {
+        const { job, canvas } = await run(stop);
+        assert.equal(job.status, 'error');
+        assert.match(job.error ?? '', frameError);
+        assert.match(canvas.nodes.find(n => n.id === id)?.data.errorMessage ?? '', frameError);
+      }
+      assert.deepEqual(calls, []);
+    });
+  }
+  test(`compatible single frame and reference batch complete (stopOnError=${stop})`, async t => {
+    const { calls, image, video, run } = await frameWorkflow(t, 4);
+    await video(await image('Still', 1), 'image-to-video');
+    await video(await image('Batch', 2), 'reference-to-video');
+    const { job } = await run(stop);
+    assert.equal(job.status, 'completed', job.error);
+    assert.deepEqual(calls.sort(), ['Batch', 'Batch', 'Still', 'image-to-video', 'reference-to-video']);
+  });
+}
+
+test('continuing preserves independent and shared images while skipping unused batches', async t => {
+  const { calls, image, video, run } = await frameWorkflow(t, 4);
+  await video(await image('Unused', 2), 'image-to-video');
+  const shared = await image('Shared', 2);
+  await video(shared, 'image-to-video');
+  await video(shared, 'reference-to-video');
+  await image('Independent', 1);
+  const { job } = await run(false);
+  assert.match(job.error ?? '', frameError);
+  assert.deepEqual(calls.sort(), ['Independent', 'Shared', 'Shared', 'reference-to-video']);
 });

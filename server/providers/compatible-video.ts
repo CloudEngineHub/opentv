@@ -118,6 +118,19 @@ async function sourceVideo(input: string | Buffer, ffmpeg: string, signal: Abort
   return blob;
 }
 
+const frameInputError = 'Check video inputs. Supply one first frame or a separate set of reference images.';
+
+// The workflow includes the direct first frame in the merged reference list.
+function hasExtraFrame({ image, referenceImages }: Pick<VideoGenerationRequest, 'image' | 'referenceImages'>) {
+  return referenceImages?.some(ref => ref !== image);
+}
+
+export function compatibleFrameError(model: ModelDescriptor, mode?: string,
+  inputs?: Pick<VideoGenerationRequest, 'image' | 'referenceImages'>) {
+  if (model.compatible?.protocol === 'openai-videos' && mode === 'image-to-video' &&
+      inputs?.image && hasExtraFrame(inputs)) return frameInputError;
+}
+
 function videoInputs(opts: Options) {
   const refs = opts.referenceImages ?? [];
   const mode = requestMode(opts);
@@ -133,8 +146,7 @@ function videoInputs(opts: Options) {
   }
   if (mode === 'text-to-video' && !opts.image && !refs.length) return;
   if (!model) throw new Error('Missing compatible video model.');
-  // The workflow includes the direct first frame in the merged reference list.
-  if (mode === 'image-to-video' && opts.image && refs.every(ref => ref === opts.image)) {
+  if (mode === 'image-to-video' && opts.image && !hasExtraFrame(opts)) {
     return { field: 'input_reference', images: [opts.image] };
   }
   if (mode === 'reference-to-video' && !opts.image && refs.length) {
@@ -142,7 +154,7 @@ function videoInputs(opts: Options) {
     if (refs.length > max) throw new Error(`Compatible video accepts at most ${max} reference images.`);
     return { field: 'reference_images', images: refs };
   }
-  throw new Error('Check video inputs. Supply one first frame or a separate set of reference images.');
+  throw new Error(frameInputError);
 }
 
 // Header-only preflight and multipart construction enforce the same image contract.
@@ -251,7 +263,10 @@ async function download(url: string, apiKey: string | undefined, signal: AbortSi
 }
 
 export function assertCompatibleFrameMode(model: ModelDescriptor,
-  { mode, frameIssue: issue, aspectRatio }: Pick<VideoGenerationRequest, 'mode' | 'frameIssue' | 'aspectRatio'>) {
+  inputs: Pick<VideoGenerationRequest, 'mode' | 'frameIssue' | 'aspectRatio' | 'image' | 'referenceImages'>) {
+  const { mode, frameIssue: issue, aspectRatio } = inputs;
+  const error = compatibleFrameError(model, mode, inputs);
+  if (error) throw new NodeValidationError(error, 'video_frame_reference_conflict');
   if (model.compatible?.protocol === 'sync-lipsync' && canonicalizeVideoMode(mode) !== 'lipsync') {
     throw new NodeValidationError(validationMessage('video_lipsync_model_conflict', 'en-US'), 'video_lipsync_model_conflict');
   }

@@ -11,7 +11,10 @@ import type { ExpectedVideoSpecs } from '../../shared/workflow-scope.ts';
 import { usesRunway, type UpscaleReview } from '../../shared/runway.ts';
 import type { ProviderGatewayLike } from './executor.ts';
 import { assertValidMediaInputs, type MediaInputCheckItem } from '../media/validate-media.ts';
-import { NodeValidationError } from '../../shared/node-validation.ts';
+import {
+  canvasMediaInputs, getOrderedIncomingEntries, NodeValidationError, normalizeImageMode,
+  resolveCanvasVideoMode, resolveFirstLastFrameEntries,
+} from '../../shared/node-validation.ts';
 import type { NodeModelValidationContext as InputContext } from './image-inputs.ts';
 import type { BeforeVideoDispatch, VideoQueueStateEvent } from '../providers/opendesign.ts';
 import type { VideoReceipt } from '../providers/media-recovery.ts';
@@ -54,6 +57,38 @@ export function bindExecutionProvider(node: CanvasNode, options: ExecutionOption
     node: requiredProviderId ? { ...node, data: { ...node.data, providerId: requiredProviderId } } : node,
     requiredProviderId,
   };
+}
+
+// Predict routes without making one node's input errors fatal to its siblings.
+export function plannedMediaContext(canvas: CanvasDocument, node: CanvasNode, planned: ReadonlySet<string>): NodeModelValidationContext {
+  const incoming = getOrderedIncomingEntries(canvas, node.id);
+  const { imageEntries } = canvasMediaInputs(node, incoming, planned);
+  if (node.type === 'image') return {
+    mode: node.data.mode || normalizeImageMode(node.data.mode, node.data.model),
+    hasReferenceImages: imageEntries.length > 0,
+  };
+  const mode = resolveCanvasVideoMode(canvas, node, imageEntries.length > 0);
+  const videoInputs = mode === 'image-to-video' && imageEntries.length > 1 ? {
+    image: resolveFirstLastFrameEntries(imageEntries).firstFrame?.key,
+    referenceImages: imageEntries.map(entry => entry.key),
+  } : undefined;
+  return { mode, videoInputs };
+}
+
+// Keep independent images and any producer still needed by a scheduled consumer.
+export function pruneUnusedImages(levels: CanvasNode[][], canvas: CanvasDocument, failures: ReadonlyMap<string, string>,
+  recovering: (node: CanvasNode) => unknown) {
+  const planned = new Set(levels.flat().map(node => node.id));
+  const unused = new Set(canvas.edges.filter(edge => failures.has(edge.target)).map(edge => edge.source));
+  for (const edge of canvas.edges) {
+    if (planned.has(edge.target) && !failures.has(edge.target)) unused.delete(edge.source);
+  }
+  let removed = 0;
+  for (const [index, level] of levels.entries()) {
+    levels[index] = level.filter(node => node.type !== 'image' || !unused.has(node.id) || recovering(node));
+    removed += level.length - levels[index].length;
+  }
+  return removed;
 }
 
 export function requireUpscaleReview(node: CanvasNode, options: ExecutionOptions) {
@@ -172,7 +207,7 @@ export interface GenerationGateway {
   withWorkflowAccount?<T>(run: () => Promise<T>): Promise<T>;
   reviewFrames?: FrameReviewer;
   reviewVideo?: TakeReviewer;
-  preflightSyncVideo?(node: CanvasNode, context: NodeModelValidationContext, signal?: AbortSignal): Promise<void>;
+  preflightWorkflowVideo?(node: CanvasNode, context: NodeModelValidationContext, signal?: AbortSignal): Promise<string | undefined>;
   preflightAdaptationMedia?(nodes: CanvasNode[], signal?: AbortSignal): Promise<void>;
   validateMediaBindings?(
     nodes: CanvasNode[],
