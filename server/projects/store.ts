@@ -394,6 +394,20 @@ export class ProjectStore {
 
   private readonly files = projectFiles(() => this.library.assertCurrent());
 
+  // Keep the replacement local to the invoking tool. A read after failure
+  // could already include another editor's changes.
+  private readonly pendingMetadata = new AsyncLocalStorage<{ canvas?: CanvasDocument }>();
+
+  async withPartialCanvasSave<T>(run: () => Promise<T>, onPartial: (canvas: CanvasDocument) => void): Promise<T> {
+    const pending: { canvas?: CanvasDocument } = {};
+    try {
+      return await this.pendingMetadata.run(pending, run);
+    } catch (error) {
+      if (pending.canvas) onPartial(pending.canvas);
+      throw error;
+    }
+  }
+
   private async writeNewCanvas(file: string, canvas: CanvasDocument) {
     await checkNewCanvasPath(file);
     await this.files.writeJsonAtomic(file, canvas);
@@ -1071,12 +1085,17 @@ export class ProjectStore {
 
     this.notifyWrite(project.id);
     if (patch.nodes) await this.archiveRemovedTakes(project, existing.nodes, updated.nodes);
-    await this.files.writeJsonAtomic(absPath, updated, options?.onCanvasCommit);
+    const pending = this.pendingMetadata.getStore();
+    await this.files.writeJsonAtomic(absPath, updated, () => {
+      if (pending) pending.canvas = updated;
+      options?.onCanvasCommit?.();
+    });
     await this.files.writeJsonAtomic(path.join(project.rootDir, 'project.json'), {
       ...project,
       canvases: nextCanvases,
       updatedAt: now,
     });
+    if (pending) pending.canvas = undefined;
 
     return updated;
   }

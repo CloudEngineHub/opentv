@@ -432,7 +432,11 @@ export class TurnGuard {
       }
       let result: T;
       try {
-        result = await run();
+        result = await store.withPartialCanvasSave(run, saved => {
+          if (saved.projectId !== b.projectId || saved.id !== b.canvasId) return;
+          if (!layoutMutation && existingNodeLayoutChanged(canvas, saved)) this.layoutDrifted = true;
+          this.recordCommit(saved.revision, saved);
+        });
       } catch (err) {
         if (err instanceof CanvasRevisionConflictError && !err.turnLocked) {
           // Never treat paid/execution tools as safely retryable after run() has started.

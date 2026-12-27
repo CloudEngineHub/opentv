@@ -4,7 +4,7 @@ import { answerAppConfirmation } from './helpers/app-confirmation.ts';
 import { launchBrowser } from './helpers/browser.ts';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import fs, { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -1100,6 +1100,48 @@ test('a queued stage brief waits for an in-flight tool and preserves its canvas 
   guard.advanceQueue({ projectId, queuedMessages: [item] });
   assert.equal(item.expectedRevision, saved?.revision);
 });
+
+for (const failedWrite of ['canvas', 'project'] as const) {
+  test(`MCP respects the canvas replacement boundary when the ${failedWrite} write fails`, async t => {
+    const { bind, mcp, store, projectId, canvasId, canvas } = await fixture(t);
+    const guard = bind('auto');
+    const update = (prompt: string) => mcp(guard, 'update_node', { nodeId: 'two', prompt });
+    const project = await store.getProject(projectId);
+    const canvasFile = path.join(project.rootDir, project.canvases[0]!.file);
+    const rename = fs.rename;
+    let committed = false;
+    const mock = t.mock.method(fs, 'rename', async (from: string, to: string) => {
+      if (failedWrite === 'canvas' ? to === canvasFile : committed && to === path.join(project.rootDir, 'project.json')) {
+        throw Object.assign(new Error('write failed'), { code: 'ENOSPC' });
+      }
+      await rename(from, to);
+      if (to === canvasFile) committed = true;
+    });
+    const failed = await update('agent edit');
+    mock.mock.restore();
+    assert.equal(failed.isError, true);
+    assert.equal(failed.structuredContent?.error, 'write failed');
+    const saved = await store.getCanvas(projectId, canvasId);
+    assert.equal(saved.nodes[1].data.prompt, failedWrite === 'canvas' ? 'two' : 'agent edit');
+    assert.equal(guard.revisionConflict, false);
+    const position = { x: 830, y: 470 };
+    if (failedWrite === 'canvas') {
+      assert.equal(guard.binding.revision, canvas.revision);
+      await store.updateNode(projectId, canvasId, 'two', { position });
+      assert.ok(!(await update('retry')).isError);
+    } else {
+      await store.updateNode(projectId, canvasId, 'two', { position, data: { prompt: 'two' } });
+      const stale = await update('stale');
+      assert.equal(stale.isError, true);
+      assert.equal(stale.structuredContent?.code, 'CANVAS_REVISION_CONFLICT');
+      assert.equal(stale.structuredContent?.expectedRevision, saved.revision);
+      assert.equal(guard.revisionConflict, true);
+    }
+    const node = (await store.getCanvas(projectId, canvasId)).nodes[1];
+    assert.equal(node.data.prompt, failedWrite === 'canvas' ? 'retry' : 'two');
+    assert.deepEqual(node.position, position);
+  });
+}
 
 test('MCP advances only queued baselines from its own canvas and chain of committed revisions', async t => {
   const { bind, mcp, store, projectId, canvasId, canvas } = await fixture(t);
