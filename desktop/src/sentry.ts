@@ -18,7 +18,7 @@ export function endpoints(dsn: string) {
 }
 
 export type Role = 'main' | 'sidecar' | 'renderer' | 'gpu' | 'child';
-export type Pending = { at: number; id: string; type: 'session' | 'event'; payload: object };
+export type Pending = { at: number; id: string; type: 'session' | 'event'; payload: object; tried?: boolean };
 
 const desktopTags = { product_domain: 'opentv', app: 'desktop' };
 
@@ -93,16 +93,22 @@ export function createReporter(options: {
     if (queue.length) sending ??= deliver().finally(() => { sending = undefined; });
   }
 
+  // Keep the outbox at 20 items. A deduplicated fatal may be the only sample all day.
+  function evict() {
+    const sid = (item: Pending) => item.type === 'session' ? (item.payload as { sid?: string }).sid : undefined;
+    const error = queue.find(entry => isError(entry) && !isBoundary(entry)) ?? queue.find(isError);
+    // A start without its end, or the reverse, skews release health. Drop the oldest matched pair together.
+    const paired = error ? undefined : queue.map(sid).find((id, at, ids) => id && ids.indexOf(id, at + 1) > 0);
+    const victims = paired ? queue.filter(entry => sid(entry) === paired)
+      : [error ?? queue.find(entry => entry.type === 'session') ?? queue[0]];
+    for (const victim of victims) queue.splice(queue.indexOf(victim), 1);
+  }
+
   function send(type: Pending['type'], payload: object, id = randomUUID().replaceAll('-', '')) {
     if (!enabled()) return;
     const previous = queue.slice();
     queue.push({ at: Date.now(), id, type, payload });
-    if (queue.length > 20) {
-      // A session start is replaceable. A deduplicated fatal may be the only sample all day.
-      const victim = queue.find(entry => isError(entry) && !isBoundary(entry)) ?? queue.find(isError) ??
-        queue.find(entry => (entry.payload as { init?: boolean })?.init) ?? queue.find(entry => entry.type === 'session');
-      queue.splice(victim ? queue.indexOf(victim) : 0, 1);
-    }
+    if (queue.length > 20) evict();
     if (!save() && type === 'event') {
       queue.splice(0, queue.length, ...previous);
       return false;

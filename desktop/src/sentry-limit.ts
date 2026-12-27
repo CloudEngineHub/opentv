@@ -78,9 +78,11 @@ export function errorLimit(dir: string, release: string) {
     // Include offline replay and retries in a separate wire ceiling.
     attempt(group: Group) {
       const data = available(group);
-      if (!data) return false;
+      if (!data) return 'denied';
       data[group].attempts++;
-      return persist(file, data);
+      if (persist(file, data)) return 'allowed';
+      data[group].attempts--;
+      return 'unsaved';
     },
     forget() {
       state = undefined;

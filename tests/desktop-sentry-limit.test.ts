@@ -11,7 +11,7 @@ async function fixture(t: TestContext, endpoint?: string) {
   const dir = await mkdtemp(join(tmpdir(), 'error-limit-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const events: { level: string; tags: Record<string, string>; extra?: { suppressed_since_last_event: number } }[] = [];
-  const sessions: { status: string; errors: number }[] = [];
+  const sessions: { sid: string; init: boolean; status: string; errors: number }[] = [];
   let status = 200;
   let offline = false;
   let version = '1.0.0';
@@ -153,13 +153,24 @@ for (const failure of ['corrupt record', 'daily write', 'minute write']) {
     const f = await fixture(t);
     f.offline(true);
     await captureAll(f);
+    const blocked = failure === 'daily write' ? f.file + '.tmp' : join(dirname(f.file), 'attempts.json.tmp');
     if (failure === 'corrupt record') await writeFile(f.file, '{');
-    else if (failure === 'daily write') await mkdir(f.file + '.tmp');
-    else await mkdir(join(dirname(f.file), 'attempts.json.tmp'));
+    else await mkdir(blocked);
     f.offline(false);
     await f.restart();
     assert.equal(f.events.length, 0);
     assert.deepEqual(f.sessions.map(s => s.status), ['ok', 'crashed', 'ok']);
+    if (failure === 'corrupt record') return;
+    // More failed launches than the daily attempt ceiling must not use up the saved sample.
+    for (let i = 0; i < 8; i++) {
+      t.mock.timers.tick(61_000);
+      await f.restart();
+    }
+    assert.equal(f.events.length, 0);
+    await rm(blocked, { recursive: true });
+    t.mock.timers.tick(61_000);
+    await f.restart();
+    assert.deepEqual(f.events.map(e => e.level), ['fatal']);
   });
 }
 
@@ -307,10 +318,36 @@ for (const distinct of [1, 3]) {
     online = true;
     t.mock.timers.tick(61_000);
     await f.restart();
-    assert.equal(crashed, 10);
-    assert.deepEqual(delivered, [...ids]);
+    // Each fatal sample displaces at most one matched start and ending.
+    assert.equal(crashed, distinct === 1 ? 9 : 8);
+    // A sample that already failed waits behind the queued sessions, so only the set is fixed.
+    assert.deepEqual(delivered.toSorted(), [...ids].sort());
     await f.capture(1, true);
-    assert.deepEqual(delivered, [...ids]);
+    assert.equal(delivered.length, ids.size);
+  });
+}
+
+for (const crashes of [0, 1, 3]) {
+  test('a long outage keeps matched session starts and endings with ' + crashes + ' fatal samples', async t => {
+    const f = await fixture(t);
+    f.offline(true);
+    for (let i = 0; i < 20; i++) {
+      t.mock.timers.tick(61_000);
+      await f.restart();
+      if (crashes) await f.capture(i % crashes + 1, true);
+      const { queue } = JSON.parse(await readFile(f.outbox, 'utf8'));
+      assert.ok(queue.length <= 20);
+    }
+    f.offline(false);
+    t.mock.timers.tick(61_000);
+    await f.restart();
+    assert.equal(f.events.filter(e => e.level === 'fatal').length, crashes);
+    const starts = f.sessions.filter(s => s.init).map(s => s.sid);
+    const ends = f.sessions.filter(s => !s.init);
+    // The launch after recovery is still running, so only it has no ending yet.
+    assert.deepEqual(starts.slice(0, -1), ends.map(s => s.sid));
+    assert.ok(ends.length >= 8, 'matched pairs: ' + ends.length);
+    assert.ok(ends.every(s => s.status === (crashes ? 'crashed' : 'exited')));
   });
 }
 
