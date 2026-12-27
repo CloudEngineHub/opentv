@@ -1,3 +1,4 @@
+import { Dispatcher1Wrapper, getGlobalDispatcher, interceptors } from 'undici';
 import { localFailure } from './local-diagnostics.ts';
 import { localImageMime } from './local-image-format.ts';
 import type { LocalMediaOutput } from './local-video.ts';
@@ -21,6 +22,27 @@ function invalidOutput() {
   return localFailure(Object.assign(new Error('Local generation completed without usable image output'), {
     code: 'LOCAL_OUTPUT_INVALID',
   }), 'output');
+}
+
+export function localImageDownloadInit(headers: Record<string, string>, signal: AbortSignal) {
+  // Fetch flushes gzip at EOF even without a trailer. Decode strictly before
+  // fetch can turn an unfinished stream into a successful partial image.
+  const dispatcher = new Dispatcher1Wrapper(getGlobalDispatcher().compose(interceptors.decompress()));
+  return { headers, signal, dispatcher };
+}
+
+export async function readLocalImageDownload(
+  response: Response, sourceUrl: string, signal: AbortSignal,
+): Promise<LocalMediaOutput> {
+  const bytes = await response.arrayBuffer().catch(() => {
+    signal.throwIfAborted();
+    throw invalidOutput();
+  });
+  return {
+    buffer: Buffer.from(bytes),
+    mimeType: response.headers.get('content-type')?.split(';')[0]?.trim() || 'image/png',
+    sourceUrl,
+  };
 }
 
 export async function readLocalImageOutputs(
