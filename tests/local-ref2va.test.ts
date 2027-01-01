@@ -153,4 +153,26 @@ for (const engine of ['comfyui', 'freevideo']) {
       assert.deepEqual(node.inputs.reference_image, ['1', 0]);
     });
   }
+
+  const entries: [string, object][] = [
+    ['MiniMaxH3Generate', generator({ ...shared, model: [['other']] })],
+    ['FreeVideoGenerate', promptOnly],
+    ['FreeVideoMiniMaxH3', generator(shared)],
+  ];
+  const orderings = [
+    [0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0],
+  ];
+  for (const order of orderings) {
+    const label = order.map(i => entries[i][0]).join(' -> ');
+    test(engine + ' selects default image-capable generator over excluded checkpoint (' + label + ')', async t => {
+      const nodes = Object.fromEntries(order.map(i => entries[i]));
+      const { run, calls, prompts } = await fixture(t, engine, nodes, [], 'FreeVideoGenerate');
+      assert.equal((await run(builtIn)).modelId, builtIn);
+      assert.deepEqual(calls, ['/object_info', 'dispatch', '/upload/image', '/prompt', '/history/job', '/view']);
+      const node = Object.values(prompts[0]).find(n => n.class_type === 'FreeVideoMiniMaxH3');
+      assert.ok(node);
+      assert.deepEqual(node.inputs.first_frame, ['1', 0]);
+      assert.deepEqual(node.inputs.reference_image, ['1', 0]);
+    });
+  }
 }

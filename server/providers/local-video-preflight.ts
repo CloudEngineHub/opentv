@@ -240,7 +240,8 @@ function preferGenerator(candidate: GeneratorPlan, current: GeneratorPlan) {
     return candidate.inputsKnown;
   }
   if (candidate.listed !== current.listed) return candidate.listed;
-  return !!candidate.freeText && !current.freeText;
+  if (!!candidate.freeText !== !!current.freeText) return !!candidate.freeText;
+  return !candidate.choices && !!current.choices;
 }
 
 function planGenerator(catalog: ComfyObjectInfo | undefined, freeVideoNode: string | undefined,
